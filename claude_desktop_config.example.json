@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "roomos": {
+      "command": "node",
+      "args": ["C:/Users/rkanthet/device-mcp-server/dist/index.js"],
+      "env": {
+        "WEBEX_ACCESS_TOKEN": "YOUR_ACCESS_TOKEN_HERE"
+      },
+      "description": "Cisco RoomOS Device Control Server"
+    }
+  }
+}
