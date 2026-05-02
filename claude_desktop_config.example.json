@@ -1,12 +1,9 @@
 {
   "mcpServers": {
-    "roomos": {
+    "webex-meetings": {
       "command": "node",
-      "args": ["C:/Users/rkanthet/device-mcp-server/dist/index.js"],
-      "env": {
-        "WEBEX_ACCESS_TOKEN": "YOUR_ACCESS_TOKEN_HERE"
-      },
-      "description": "Cisco RoomOS Device Control Server"
+      "args": ["C:/Users/rkanthet/mcp-connector-new/dist/index.js"],
+      "description": "Webex Meetings MCP bridge (proxies https://mcp.webexapis.com/mcp/webex-meeting). Requires .env with WEBEX_CLIENT_ID/SECRET and a one-time browser auth at http://localhost:3000/auth/start."
     }
   }
 }

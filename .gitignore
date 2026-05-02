@@ -27,6 +27,17 @@ coverage/
 .env.local
 .env.*.local
 
+# Persisted OAuth tokens (NEVER commit)
+.tokens/
+*.tokens.json
+webex-oauth.json
+
+# Playwright MCP session artifacts (may contain console logs / screenshots)
+.playwright-mcp/
+webex-login.png
+webex-password.png
+*.screenshot.png
+
 # Editor directories and files
 .idea/
 .vscode/

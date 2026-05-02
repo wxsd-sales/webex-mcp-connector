@@ -1,27 +1,37 @@
 {
-  "name": "device-mcp-server",
-  "version": "1.0.0",
-  "description": "MCP Server for Cisco RoomOS Device APIs",
+  "name": "webex-meetings-mcp-bridge",
+  "version": "2.0.0",
+  "description": "MCP bridge that proxies the official Webex Meetings MCP server with an OAuth 2.0 front-end, suitable for clients (e.g. Webex AI Agent Studio) that cannot supply a Webex bearer token directly.",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
-    "device-mcp-server": "dist/index.js"
+    "webex-meetings-mcp-bridge": "dist/index.js"
   },
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
     "start": "node dist/index.js",
+    "start:http": "cross-env TRANSPORT=http node dist/index.js",
+    "auth": "node dist/index.js --auth",
+    "typecheck": "tsc --noEmit",
+    "lint": "tsc --noEmit",
+    "test": "node --import tsx --test --test-reporter=spec tests/token-manager.test.ts tests/meetings-client.test.ts tests/meetings-tools.test.ts tests/oauth-router.test.ts",
+    "tunnel:quick": "cloudflared tunnel --url http://localhost:3000",
     "prepare": "npm run build"
   },
   "keywords": [
     "mcp",
-    "roomos",
-    "cisco",
     "webex",
-    "collaboration"
+    "webex-meetings",
+    "oauth",
+    "bridge",
+    "ai-agent-studio"
   ],
   "author": "",
   "license": "MIT",
+  "engines": {
+    "node": ">=20.6.0"
+  },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.24.2",
     "axios": "^1.7.0",
@@ -35,6 +45,8 @@
     "@types/cors": "^2.8.17",
     "@types/express": "^4.17.21",
     "@types/node": "^20.0.0",
+    "cross-env": "^7.0.3",
+    "tsx": "^4.19.0",
     "typescript": "^5.3.0"
   }
 }

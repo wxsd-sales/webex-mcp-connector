@@ -1,1185 +1,463 @@
 #!/usr/bin/env node
-
 import dotenv from "dotenv";
 import express from "express";
 import cors from "cors";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import {
+  isInitializeRequest,
+  ListResourcesRequestSchema,
+  ListResourceTemplatesRequestSchema,
+  ListPromptsRequestSchema,
+} from "@modelcontextprotocol/sdk/types.js";
 import { randomUUID } from "crypto";
 import { z } from "zod";
-import { WebexCloudClient } from "./webex-client.js";
-import type { CloudDeviceConfig, RoomOSResponse } from "./types.js";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
+
+import { TokenStore } from "./oauth/token-store.js";
+import { TokenManager } from "./oauth/token-manager.js";
+import { createOAuthRouter } from "./oauth/oauth-router.js";
+import { MeetingsMcpClient } from "./meetings/meetings-mcp-client.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 dotenv.config({ path: join(__dirname, "..", ".env") });
 
-const SERVER_NAME = "device-mcp-server";
-const SERVER_VERSION = "1.0.0";
+const SERVER_NAME = "webex-meetings-mcp-bridge";
+const SERVER_VERSION = "2.0.0";
 
-const DEFAULT_ACCESS_TOKEN = process.env.WEBEX_ACCESS_TOKEN || "";
-
-//json to zod: https://github.com/modelcontextprotocol/typescript-sdk/tree/main?tab=readme-ov-file#installation
-function convertJsonSchemaToZod(properties: any, required: string[] = []) {
-  if (!properties || typeof properties !== "object") {
-    return {};
-  }
-
-  const zodSchema: Record<string, any> = {};
-
-  for (const [key, prop] of Object.entries(properties)) {
-    const typedProp = prop as any;
-    let zodType: any;
-
-    if (typedProp.type === "string") {
-      zodType = z.string();
-    } else if (typedProp.type === "number") {
-      zodType = z.number();
-    } else if (typedProp.type === "integer") {
-      zodType = z.number().int();
-    } else if (typedProp.type === "boolean") {
-      zodType = z.boolean();
-    } else if (typedProp.type === "array") {
-      zodType = z.array(z.any());
-    } else if (typedProp.type === "object") {
-      zodType = z.object({});
-    } else {
-      zodType = z.string();
-    }
-
-    if (!required.includes(key)) {
-      zodType = zodType.optional();
-    }
-
-    zodSchema[key] = zodType;
-  }
-
-  return zodSchema;
+interface BridgeConfig {
+  port: number;
+  transport: "http" | "stdio";
+  webexClientId: string;
+  webexClientSecret: string;
+  webexRedirectUri: string;
+  webexScopes: string;
+  meetingsMcpUrl: string;
+  meetingsToolPrefix: string;
+  tokenStorePath: string;
 }
 
-async function createMcpServer() {
+function loadConfig(): BridgeConfig {
+  const port = parseInt(
+    process.env.BRIDGE_PORT || process.env.PORT || "3000",
+    10
+  );
+  const modeFromEnv = (
+    process.env.TRANSPORT ||
+    process.env.MCP_MODE ||
+    process.env.MODE ||
+    ""
+  ).toLowerCase();
+  const transport: "http" | "stdio" =
+    process.argv.includes("--http") || modeFromEnv === "http" ? "http" : "stdio";
+
+  return {
+    port,
+    transport,
+    webexClientId: process.env.WEBEX_CLIENT_ID || "",
+    webexClientSecret: process.env.WEBEX_CLIENT_SECRET || "",
+    webexRedirectUri:
+      process.env.WEBEX_REDIRECT_URI ||
+      `http://localhost:${port}/oauth/callback`,
+    webexScopes:
+      process.env.WEBEX_SCOPES ||
+      "spark:mcp meeting:schedules_read meeting:schedules_write meeting:participants_read meeting:summaries_read meeting:recordings_read meeting:transcripts_read",
+    meetingsMcpUrl:
+      process.env.WEBEX_MEETINGS_MCP_URL ||
+      "https://mcp.webexapis.com/mcp/webex-meeting",
+    meetingsToolPrefix: process.env.MEETINGS_TOOL_PREFIX || "meetings_",
+    tokenStorePath:
+      process.env.TOKEN_STORE_PATH ||
+      join(__dirname, "..", ".tokens", "webex-oauth.json"),
+  };
+}
+
+/**
+ * Recursively converts a JSON-Schema node to a zod type. Supports the parts
+ * of JSON Schema that the upstream Webex Meetings MCP server actually emits:
+ * type, properties, required, items, enum, anyOf/oneOf, additionalProperties.
+ */
+function jsonSchemaNodeToZod(node: any): z.ZodTypeAny {
+  if (!node || typeof node !== "object") return z.unknown();
+
+  if (Array.isArray(node.enum) && node.enum.length > 0) {
+    if (node.enum.every((v: unknown) => typeof v === "string")) {
+      return z.enum(node.enum as [string, ...string[]]);
+    }
+    return z.union(node.enum.map((v: unknown) => z.literal(v as any)) as any);
+  }
+
+  if (Array.isArray(node.anyOf) && node.anyOf.length > 0) {
+    const variants = node.anyOf.map(jsonSchemaNodeToZod);
+    return variants.length === 1 ? variants[0] : (z.union(variants as any) as any);
+  }
+  if (Array.isArray(node.oneOf) && node.oneOf.length > 0) {
+    const variants = node.oneOf.map(jsonSchemaNodeToZod);
+    return variants.length === 1 ? variants[0] : (z.union(variants as any) as any);
+  }
+
+  const t = Array.isArray(node.type) ? node.type[0] : node.type;
+  switch (t) {
+    case "string":
+      return z.string();
+    case "number":
+      return z.number();
+    case "integer":
+      return z.number().int();
+    case "boolean":
+      return z.boolean();
+    case "null":
+      return z.null();
+    case "array": {
+      const itemSchema = node.items
+        ? jsonSchemaNodeToZod(node.items)
+        : z.unknown();
+      return z.array(itemSchema);
+    }
+    case "object":
+    default: {
+      const props = (node.properties as Record<string, unknown>) || {};
+      const required = Array.isArray(node.required) ? node.required : [];
+      const shape: Record<string, z.ZodTypeAny> = {};
+      for (const [k, v] of Object.entries(props)) {
+        let z_ = jsonSchemaNodeToZod(v);
+        if (!required.includes(k)) z_ = z_.optional();
+        shape[k] = z_;
+      }
+      // Passthrough: the upstream may add fields we don't know about; do not
+      // strip them from structuredContent.
+      const obj = z.object(shape).passthrough();
+      return obj;
+    }
+  }
+}
+
+/**
+ * Builds the raw zod-shape that registerTool() expects. Equivalent to taking
+ * a JSON-schema object node and returning {field: zodType, ...}.
+ */
+function jsonSchemaToShape(
+  properties: Record<string, any> | undefined,
+  required: string[] = []
+): Record<string, z.ZodTypeAny> {
+  if (!properties || typeof properties !== "object") return {};
+  const shape: Record<string, z.ZodTypeAny> = {};
+  for (const [k, v] of Object.entries(properties)) {
+    let z_ = jsonSchemaNodeToZod(v);
+    if (!required.includes(k)) z_ = z_.optional();
+    shape[k] = z_;
+  }
+  return shape;
+}
+
+/**
+ * Builds an MCP server pre-registered with the upstream Webex Meetings tools.
+ * If the upstream is unreachable (e.g. no OAuth yet), the server is still
+ * returned — it will simply expose zero tools until /auth/start completes.
+ */
+export async function createMcpServer(opts: {
+  meetingsClient: MeetingsMcpClient | null;
+}): Promise<McpServer> {
   const server = new McpServer(
-    {
-      name: SERVER_NAME,
-      version: SERVER_VERSION,
-    },
+    { name: SERVER_NAME, version: SERVER_VERSION },
     {
       capabilities: {
-        tools: {},
+        tools: { listChanged: false },
+        resources: { listChanged: false },
+        prompts: { listChanged: false },
       },
     }
   );
 
-  const clients = new Map<string, WebexCloudClient>();
+  // Always wire empty list handlers for resources/prompts so MCP clients
+  // (e.g. Inspector) get a clean empty list rather than a -32601 when they
+  // open the Resources or Prompts tabs.
+  server.server.setRequestHandler(ListResourcesRequestSchema, async () => ({
+    resources: [],
+  }));
+  server.server.setRequestHandler(
+    ListResourceTemplatesRequestSchema,
+    async () => ({ resourceTemplates: [] })
+  );
+  server.server.setRequestHandler(ListPromptsRequestSchema, async () => ({
+    prompts: [],
+  }));
 
-  const getClient = (config: CloudDeviceConfig): WebexCloudClient => {
-    const key = `${config.deviceId}:${config.accessToken}`;
-    if (!clients.has(key)) {
-      clients.set(key, new WebexCloudClient(config));
-    }
-    return clients.get(key)!;
-  };
-
-  const tools = [
-    {
-      name: "list_devices",
-      description:
-        "List all Webex devices accessible with your access token. Use this first to discover available devices and get their deviceId for subsequent commands.",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-        },
-        required: [],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        return await WebexCloudClient.listDevices(accessToken);
-      },
-    },
-    {
-      name: "dial",
-      description: "Dial a number or SIP URI to start a call",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-          number: { type: "string" },
-          protocol: { type: "string", enum: ["SIP", "H323", "Spark"] },
-        },
-        required: ["deviceId", "number"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.dial(args.number, args.protocol || "SIP");
-      },
-    },
-    {
-      name: "answer_call",
-      description: "Answer an incoming call",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-          callId: { type: "number" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.answerCall(args.callId);
-      },
-    },
-    {
-      name: "disconnect_call",
-      description: "Disconnect an active call",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-          callId: { type: "number" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.disconnectCall(args.callId);
-      },
-    },
-    {
-      name: "hold_call",
-      description: "Put a call on hold",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-          callId: { type: "number" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.holdCall(args.callId);
-      },
-    },
-    {
-      name: "resume_call",
-      description: "Resume a call that is on hold",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-          callId: { type: "number" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.resumeCall(args.callId);
-      },
-    },
-    {
-      name: "get_call_status",
-      description: "Get current call status",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.getCallStatus();
-      },
-    },
-    {
-      name: "set_volume",
-      description: "Set audio volume level (0-100)",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-          level: { type: "number" },
-        },
-        required: ["deviceId", "level"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.setVolume(args.level);
-      },
-    },
-    {
-      name: "mute_microphones",
-      description: "Mute all microphones",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.muteMicrophones();
-      },
-    },
-    {
-      name: "unmute_microphones",
-      description: "Unmute all microphones",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.unmuteMicrophones();
-      },
-    },
-    {
-      name: "toggle_mute",
-      description: "Toggle microphone mute status",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.toggleMute();
-      },
-    },
-    {
-      name: "get_audio_status",
-      description: "Get current audio status",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.getAudioStatus();
-      },
-    },
-    {
-      name: "set_main_video_source",
-      description: "Set the main video source",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-          sourceId: { type: "number" },
-        },
-        required: ["deviceId", "sourceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.setMainVideoSource(args.sourceId);
-      },
-    },
-    {
-      name: "enable_self_view",
-      description: "Enable self-view video",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.enableSelfView();
-      },
-    },
-    {
-      name: "disable_self_view",
-      description: "Disable self-view video",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.disableSelfView();
-      },
-    },
-    {
-      name: "get_video_status",
-      description: "Get current video status",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.getVideoStatus();
-      },
-    },
-    {
-      name: "move_camera",
-      description: "Move camera position (pan, tilt, zoom)",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-          cameraId: { type: "number" },
-          pan: { type: "number" },
-          tilt: { type: "number" },
-          zoom: { type: "number" },
-        },
-        required: ["deviceId", "cameraId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.moveCamera(args.cameraId, {
-          pan: args.pan,
-          tilt: args.tilt,
-          zoom: args.zoom,
-        });
-      },
-    },
-    {
-      name: "activate_camera_preset",
-      description: "Activate a saved camera preset",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-          presetId: { type: "number" },
-        },
-        required: ["deviceId", "presetId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.activateCameraPreset(args.presetId);
-      },
-    },
-    {
-      name: "store_camera_preset",
-      description: "Store current camera position as a preset",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-          presetId: { type: "number" },
-        },
-        required: ["deviceId", "presetId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.storeCameraPreset(args.presetId);
-      },
-    },
-    {
-      name: "activate_standby",
-      description: "Put device into standby mode",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.activateStandby();
-      },
-    },
-    {
-      name: "deactivate_standby",
-      description: "Wake device from standby mode",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.deactivateStandby();
-      },
-    },
-    {
-      name: "get_standby_status",
-      description: "Get device standby status",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.getStandbyStatus();
-      },
-    },
-    {
-      name: "start_presentation",
-      description: "Start sharing presentation",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-          sourceId: { type: "number" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.startPresentation(args.sourceId);
-      },
-    },
-    {
-      name: "stop_presentation",
-      description: "Stop sharing presentation",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.stopPresentation();
-      },
-    },
-    {
-      name: "get_presentation_status",
-      description: "Get presentation status",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.getPresentationStatus();
-      },
-    },
-    {
-      name: "get_bookings",
-      description: "Get list of room bookings",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.getBookings();
-      },
-    },
-    {
-      name: "get_booking_details",
-      description: "Get details of a specific booking",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-          bookingId: { type: "string" },
-        },
-        required: ["deviceId", "bookingId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.getBookingDetails(args.bookingId);
-      },
-    },
-    {
-      name: "get_system_info",
-      description: "Get device system information",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.getSystemInfo();
-      },
-    },
-    {
-      name: "restart_device",
-      description: "Restart the device",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.restartDevice();
-      },
-    },
-    {
-      name: "get_network_info",
-      description: "Get device network information",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.getNetworkInfo();
-      },
-    },
-    {
-      name: "send_ui_message",
-      description: "Display a message on device UI",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-          text: { type: "string" },
-          duration: { type: "number" },
-        },
-        required: ["deviceId", "text"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.sendUIMessage(args.text, args.duration);
-      },
-    },
-    {
-      name: "clear_ui_message",
-      description: "Clear message from device UI",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.clearUIMessage();
-      },
-    },
-    {
-      name: "open_web_kiosk",
-      description:
-        "Open a web page in kiosk/fullscreen mode on the device. Perfect for displaying dashboards, forms, or custom web applications.",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-          url: { type: "string" },
-          title: { type: "string" },
-          mode: { type: "string", enum: ["Modal", "Fullscreen"] },
-        },
-        required: ["deviceId", "url"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.openWebKiosk(args.url, args.title, args.mode);
-      },
-    },
-    {
-      name: "close_web_kiosk",
-      description: "Close the web kiosk/webview and return to normal device UI",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.closeWebKiosk();
-      },
-    },
-    {
-      name: "get_proximity_status",
-      description: "Get device proximity status (ultrasound pairing)",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.getProximityStatus();
-      },
-    },
-    {
-      name: "run_network_diagnostics",
-      description: "Run network diagnostics to a target host",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-          targetHost: { type: "string" },
-        },
-        required: ["deviceId", "targetHost"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.runNetworkDiagnostics(args.targetHost);
-      },
-    },
-    {
-      name: "get_diagnostic_results",
-      description: "Get diagnostic results",
-      parameters: {
-        type: "object",
-        properties: {
-          accessToken: {
-            type: "string",
-            description:
-              "Webex access token (optional if WEBEX_ACCESS_TOKEN env var is set)",
-          },
-          deviceId: { type: "string" },
-        },
-        required: ["deviceId"],
-      },
-      handler: async (args: any) => {
-        const accessToken = args.accessToken || DEFAULT_ACCESS_TOKEN;
-        const client = getClient({
-          accessToken: accessToken,
-          deviceId: args.deviceId,
-        });
-        return await client.getDiagnosticResults();
-      },
-    },
-  ];
-
-  console.error(`[MCP Server] Registering ${tools.length} tools`);
-
-  // Register each tool : https://modelcontextprotocol.io/specification/2025-11-25/server/tools#message-flow
-  for (const tool of tools) {
+  let upstream: Awaited<ReturnType<MeetingsMcpClient["listTools"]>> = [];
+  if (opts.meetingsClient) {
     try {
-      server.registerTool(
-        tool.name,
-        {
-          title: tool.name
-            .replace(/_/g, " ")
-            .replace(/\b\w/g, (l) => l.toUpperCase()),
-          description: tool.description,
-          inputSchema: convertJsonSchemaToZod(
-            tool.parameters.properties || {},
-            tool.parameters.required || []
-          ),
-        },
-        async (args: any) => {
-          try {
-            const result = await tool.handler(args);
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: JSON.stringify(result, null, 2),
-                },
-              ],
-            };
-          } catch (error: any) {
-            console.error(`[MCP Server] Tool ${tool.name} error:`, error);
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `Error: ${error.message}`,
-                },
-              ],
-              isError: true,
-            };
-          }
-        }
-      );
-    } catch (error) {
+      upstream = await opts.meetingsClient.listTools();
+    } catch (err: any) {
       console.error(
-        `[MCP Server] Failed to register tool ${tool.name}:`,
-        error
+        `[Bridge] Could not list upstream meetings tools: ${err?.message || err}. ` +
+          "No meeting tools will be exposed until /auth/start completes and the upstream is reachable."
       );
     }
   }
+
+  for (const tool of upstream) {
+    const inSchema = (tool.inputSchema as any) || {};
+    const outSchema = (tool.outputSchema as any) || null;
+    const inputShape = jsonSchemaToShape(
+      inSchema.properties || {},
+      inSchema.required || []
+    );
+    const outputShape = outSchema
+      ? jsonSchemaToShape(
+          outSchema.properties || {},
+          outSchema.required || []
+        )
+      : undefined;
+
+    const config: any = {
+      title: tool.prefixedName,
+      description:
+        tool.description || `Proxied Webex Meetings tool: ${tool.name}`,
+      inputSchema: inputShape,
+    };
+    if (outputShape && Object.keys(outputShape).length > 0) {
+      config.outputSchema = outputShape;
+    }
+
+    server.registerTool(tool.prefixedName, config, async (args: any) => {
+      try {
+        const result: any = await opts.meetingsClient!.callTool(
+          tool.name,
+          args ?? {}
+        );
+        // Pass the upstream CallToolResult through verbatim so we preserve
+        // both `content` and `structuredContent`. The MCP SDK validates
+        // structuredContent against the registered outputSchema.
+        if (result && (Array.isArray(result.content) || result.structuredContent)) {
+          return result;
+        }
+        // Fallback: wrap raw payloads in a content block.
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        };
+      } catch (err: any) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error proxying upstream meetings tool '${tool.name}': ${
+                err?.message || "unknown error"
+              }`,
+            },
+          ],
+          isError: true,
+        };
+      }
+    });
+  }
+
+  // McpServer only wires up tools/list + tools/call once at least one tool is
+  // registered. Force initialization so that even with zero upstream tools
+  // (e.g. before /auth/start completes), tools/list returns an empty array
+  // instead of -32601. McpServer.setToolRequestHandlers is idempotent.
+  (server as unknown as { setToolRequestHandlers(): void }).setToolRequestHandlers();
 
   return server;
 }
 
-async function run() {
-  const args = process.argv.slice(2);
-  const modeFromEnv = (
-    process.env.TRANSPORT ||
-    process.env.MCP_MODE ||
-    process.env.MODE
-  )?.toLowerCase();
-  const isHTTP = args.includes("--http") || modeFromEnv === "http";
+async function run(): Promise<void> {
+  const cfg = loadConfig();
 
-  const mode = isHTTP ? "HTTP" : "STDIO";
-  console.error(`[MCP Server] Mode: ${mode}`);
-
-  if (isHTTP) {
-    // HTTP mode with Express + StreamableHTTP
-    const app = express();
-    app.use(express.json());
-    app.use(
-      cors({
-        origin: "*",
-        exposedHeaders: ["mcp-session-id"],
-      })
+  if (!cfg.webexClientId || !cfg.webexClientSecret) {
+    throw new Error(
+      "WEBEX_CLIENT_ID and WEBEX_CLIENT_SECRET are required. Set them in .env. " +
+        "Create an Integration at https://developer.webex.com/my-apps to get them."
     );
+  }
+  if (!cfg.meetingsMcpUrl) {
+    throw new Error(
+      "WEBEX_MEETINGS_MCP_URL is required. Set it in .env. " +
+        "Default is https://mcp.webexapis.com/mcp/webex-meeting"
+    );
+  }
 
-    const transports: Record<string, any> = {};
+  const store = new TokenStore(cfg.tokenStorePath);
+  const tokenManager = new TokenManager(store, {
+    clientId: cfg.webexClientId,
+    clientSecret: cfg.webexClientSecret,
+    redirectUri: cfg.webexRedirectUri,
+  });
 
-    // Health check
-    app.get("/health", (req, res) => {
-      res.json({
-        status: "healthy",
-        mode: "HTTP",
-        protocol: "MCP",
-        server: SERVER_NAME,
-        version: SERVER_VERSION,
-        tools: 29,
-      });
-    });
+  const meetingsClient = new MeetingsMcpClient(tokenManager, {
+    url: cfg.meetingsMcpUrl,
+    toolPrefix: cfg.meetingsToolPrefix,
+  });
 
-    // Session management : https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#session-management
-    app.post("/mcp", async (req, res) => {
-      const sessionId = req.headers["mcp-session-id"] as string;
+  console.error(
+    `[Bridge] Configured. mode=${cfg.transport} port=${cfg.port} ` +
+      `upstream=${cfg.meetingsMcpUrl} prefix=${cfg.meetingsToolPrefix}`
+  );
 
-      try {
-        let transport: StreamableHTTPServerTransport | undefined;
+  if (process.argv.includes("--auth")) {
+    await launchAuthFlow(cfg);
+    return;
+  }
 
-        if (sessionId && transports[sessionId]) {
-          transport = transports[sessionId];
-        } else if (!sessionId && isInitializeRequest(req.body)) {
-          transport = new StreamableHTTPServerTransport({
-            sessionIdGenerator: () => randomUUID(),
-            onsessioninitialized: (sessionId: string) => {
-              transports[sessionId] = transport!;
-              console.error(`[HTTP] New session initialized: ${sessionId}`);
-            },
-            onsessionclosed: (sessionId: string) => {
-              delete transports[sessionId];
-              console.error(`[HTTP] Session closed: ${sessionId}`);
-            },
-          });
-
-          transport.onclose = () => {
-            if ((transport as any).sessionId) {
-              delete transports[(transport as any).sessionId];
-            }
-          };
-
-          const server = await createMcpServer();
-          await server.connect(transport);
-        } else {
-          res.status(400).json({
-            jsonrpc: "2.0",
-            error: {
-              code: -32000,
-              message: "Bad Request: No valid session ID provided",
-            },
-            id: null,
-          });
-          return;
-        }
-
-        if (transport) {
-          await transport.handleRequest(req, res, req.body);
-        }
-      } catch (error) {
-        console.error("[HTTP] Request handling error:", error);
-        if (!res.headersSent) {
-          res.status(500).json({
-            jsonrpc: "2.0",
-            error: { code: -32603, message: "Internal server error" },
-            id: null,
-          });
-        }
-      }
-    });
-
-    // DELETE endpoint for session termination
-    app.delete("/mcp", async (req, res) => {
-      const sessionId = req.headers["mcp-session-id"] as string;
-      if (!sessionId || !transports[sessionId]) {
-        res.status(400).send("Invalid or missing session ID");
-        return;
-      }
-
-      const transport = transports[sessionId];
-      await transport.handleRequest(req, res);
-    });
-
-    const port = process.env.PORT || 3001;
-    app.listen(port, () => {
-      console.error(`[HTTP Server] running on port ${port}`);
-      console.error(
-        `[HTTP Server] Health check: http://localhost:${port}/health`
-      );
-      console.error(`[HTTP Server] MCP endpoint: http://localhost:${port}/mcp`);
-    });
-  } else {
-    // STDIO mode
-    console.error("[MCP Server] Starting in STDIO mode");
-    const server = await createMcpServer();
-
+  if (cfg.transport === "stdio") {
+    const server = await createMcpServer({ meetingsClient });
     process.on("SIGINT", async () => {
-      console.error("[MCP Server] Shutting down...");
-      await server.close();
-      process.exit(0);
+      try {
+        await server.close();
+      } finally {
+        process.exit(0);
+      }
     });
-
     const transport = new StdioServerTransport();
     await server.connect(transport);
-    console.error("[MCP Server] Connected via STDIO transport");
+    console.error("[Bridge] Connected via STDIO transport.");
+    return;
+  }
+
+  await startHttpServer(cfg, tokenManager, meetingsClient);
+}
+
+async function startHttpServer(
+  cfg: BridgeConfig,
+  tokenManager: TokenManager,
+  meetingsClient: MeetingsMcpClient
+): Promise<void> {
+  const app = express();
+  app.use(express.json({ limit: "1mb" }));
+  app.use(
+    cors({
+      origin: "*",
+      exposedHeaders: ["mcp-session-id"],
+    })
+  );
+
+  app.use(
+    createOAuthRouter(tokenManager, {
+      clientId: cfg.webexClientId,
+      redirectUri: cfg.webexRedirectUri,
+      scopes: cfg.webexScopes,
+    })
+  );
+
+  app.get("/health", async (_req, res) => {
+    let authenticated = false;
+    let meetingTools: number | "unknown" = "unknown";
+    try {
+      authenticated = await tokenManager.isAuthenticated();
+    } catch {
+      authenticated = false;
+    }
+    if (authenticated) {
+      try {
+        const tools = await meetingsClient.listTools();
+        meetingTools = tools.length;
+      } catch {
+        meetingTools = "unknown";
+      }
+    }
+    res.status(200).json({
+      status: "ok",
+      bridge: "running",
+      server: SERVER_NAME,
+      version: SERVER_VERSION,
+      transport: "streamable-http",
+      upstream: cfg.meetingsMcpUrl,
+      meetingTools,
+      authenticated,
+    });
+  });
+
+  const transports: Record<string, StreamableHTTPServerTransport> = {};
+
+  app.post("/mcp", async (req, res) => {
+    const sessionId = req.headers["mcp-session-id"] as string | undefined;
+    try {
+      let transport: StreamableHTTPServerTransport | undefined;
+      if (sessionId && transports[sessionId]) {
+        transport = transports[sessionId];
+      } else if (!sessionId && isInitializeRequest(req.body)) {
+        transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => randomUUID(),
+          onsessioninitialized: (sid: string) => {
+            if (transport) transports[sid] = transport;
+          },
+          onsessionclosed: (sid: string) => {
+            delete transports[sid];
+          },
+        });
+        transport.onclose = () => {
+          const sid = (transport as any)?.sessionId;
+          if (sid) delete transports[sid];
+        };
+        const server = await createMcpServer({ meetingsClient });
+        await server.connect(transport);
+      } else {
+        res.status(400).json({
+          jsonrpc: "2.0",
+          error: {
+            code: -32000,
+            message: "Bad Request: No valid session ID provided",
+          },
+          id: null,
+        });
+        return;
+      }
+      if (transport) await transport.handleRequest(req, res, req.body);
+    } catch (err) {
+      console.error("[Bridge] MCP request error:", err);
+      if (!res.headersSent) {
+        res.status(500).json({
+          jsonrpc: "2.0",
+          error: { code: -32603, message: "Internal server error" },
+          id: null,
+        });
+      }
+    }
+  });
+
+  app.delete("/mcp", async (req, res) => {
+    const sessionId = req.headers["mcp-session-id"] as string | undefined;
+    if (!sessionId || !transports[sessionId]) {
+      res.status(400).send("Invalid or missing session ID");
+      return;
+    }
+    await transports[sessionId].handleRequest(req, res);
+  });
+
+  await new Promise<void>((resolve) => {
+    app.listen(cfg.port, () => {
+      console.error(`[Bridge] HTTP listening on http://localhost:${cfg.port}`);
+      console.error(`  health      : http://localhost:${cfg.port}/health`);
+      console.error(`  mcp         : http://localhost:${cfg.port}/mcp`);
+      console.error(`  auth-start  : http://localhost:${cfg.port}/auth/start`);
+      console.error(`  auth-status : http://localhost:${cfg.port}/auth/status`);
+      resolve();
+    });
+  });
+}
+
+/** Convenience: opens the browser at /auth/start. Used by `npm run auth`. */
+async function launchAuthFlow(cfg: BridgeConfig): Promise<void> {
+  const { default: openBrowser } = (await import("open")) as any;
+  const url = `http://localhost:${cfg.port}/auth/start`;
+  console.error(
+    `[Bridge] Opening ${url} in your default browser. ` +
+      "Sign in with the Webex account that should own these meeting tools."
+  );
+  try {
+    await openBrowser(url);
+  } catch {
+    console.error(`[Bridge] Could not auto-open browser. Visit ${url} manually.`);
   }
 }
 
-run().catch(console.error);
+const isDirectInvocation =
+  process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+if (isDirectInvocation) {
+  run().catch((err) => {
+    console.error("[Bridge] Fatal:", err);
+    process.exit(1);
+  });
+}
